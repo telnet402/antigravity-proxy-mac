@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # antigravity-proxy-mac — 统一代理启动器
-# 支持 Antigravity 与 Antigravity IDE (双向支持)
+# 支持 Antigravity、Antigravity IDE 与 Gemini 桌面客户端
 # 采用“Chromium 参数 + 环境变量 + 配置同步 + DYLD Hook”多重保障
 # =============================================================
 
@@ -30,6 +30,9 @@ IDE_USER_SETTINGS="${HOME}/Library/Application Support/Antigravity IDE/User/sett
 APP_APP_DIR="/Applications/Antigravity.app"
 APP_EXEC="/Applications/Antigravity.app/Contents/MacOS/Antigravity"
 
+GEMINI_APP_DIR="/Applications/Gemini.app"
+GEMINI_EXEC="/Applications/Gemini.app/Contents/MacOS/Gemini"
+
 # ---------- 配置文件搜索路径 ----------
 CONFIG_PATHS=(
     "${SCRIPT_DIR}/config.json"
@@ -57,6 +60,10 @@ if [[ $# -ge 1 ]]; then
             TARGET_MODE="app"
             shift
             ;;
+        gemini|Gemini|GEMINI)
+            TARGET_MODE="gemini"
+            shift
+            ;;
         *)
             if [[ -e "$1" ]]; then
                 CUSTOM_PATH="$1"
@@ -80,6 +87,11 @@ if [[ -n "$CUSTOM_PATH" ]]; then
         TARGET_EXEC="$CUSTOM_PATH"
     fi
     TARGET_NAME="自定义目标"
+elif [[ "$TARGET_MODE" == "gemini" ]]; then
+    if [[ -f "$GEMINI_EXEC" ]]; then
+        TARGET_EXEC="$GEMINI_EXEC"
+        TARGET_NAME="Gemini"
+    fi
 elif [[ "$TARGET_MODE" == "ide" ]]; then
     if [[ -f "$IDE_EXEC" ]]; then
         TARGET_EXEC="$IDE_EXEC"
@@ -99,7 +111,7 @@ else
 fi
 
 if [[ -z "$TARGET_EXEC" || ! -f "$TARGET_EXEC" ]]; then
-    error "未找到可执行文件！请确认已在 /Applications 中安装 Antigravity 或 Antigravity IDE。"
+    error "未找到可执行文件！请确认已在 /Applications 中安装 Antigravity、Antigravity IDE 或 Gemini。"
     exit 1
 fi
 
@@ -189,10 +201,23 @@ done
 
 if [[ -n "$DYLIB" ]]; then
     export DYLD_INSERT_LIBRARIES="$DYLIB"
-    export DYLD_FORCE_FLAT_NAMESPACE=1
     export AGY_PROXY_TYPE="$PROXY_TYPE"
     export AGY_PROXY_HOST="$PROXY_HOST"
     export AGY_PROXY_PORT="$PROXY_PORT"
+fi
+
+# ---------- Gemini.app Hardened Runtime 预处理 ----------
+if [[ "$TARGET_NAME" == "Gemini" ]]; then
+    _codesign_info="$(codesign -dv "$TARGET_EXEC" 2>&1 || true)"
+    if [[ "$_codesign_info" == *"(runtime)"* ]]; then
+        info "检测到 Gemini.app 启用了 Hardened Runtime，正在解除注入限制（仅首次需要）..."
+        if [[ ! -f "${TARGET_EXEC}.orig" ]]; then
+            cp -p "$TARGET_EXEC" "${TARGET_EXEC}.orig"
+            info "已备份原始可执行文件到: ${TARGET_EXEC}.orig"
+        fi
+        codesign -f -s - "$TARGET_EXEC" >/dev/null 2>&1
+        ok "Gemini.app 注入限制已解除 ✓"
+    fi
 fi
 
 # ---------- 启动应用 ----------
@@ -207,20 +232,31 @@ if [[ "$TARGET_NAME" == "Antigravity IDE" && -d "$IDE_APP_DIR" ]]; then
     APP_BUNDLE_PATH="$IDE_APP_DIR"
 elif [[ "$TARGET_NAME" == "Antigravity" && -d "$APP_APP_DIR" ]]; then
     APP_BUNDLE_PATH="$APP_APP_DIR"
+elif [[ "$TARGET_NAME" == "Gemini" && -d "$GEMINI_APP_DIR" ]]; then
+    APP_BUNDLE_PATH="$GEMINI_APP_DIR"
 fi
 
 # 检查当前是否在后台运行或者用户指定了命令行模式
-if [[ -n "$APP_BUNDLE_PATH" && "${AGY_CLI_MODE:-0}" != "1" ]]; then
+if [[ "$TARGET_NAME" == "Gemini" ]]; then
+    # LaunchServices (open) 与 /usr/bin/nohup 均会触发 SIP 剥离 DYLD_* 变量，因此由当前 shell 直接后台拉起
+    if [[ "${AGY_CLI_MODE:-0}" == "1" ]]; then
+        exec "$TARGET_EXEC" ${@+"$@"}
+    else
+        "$TARGET_EXEC" ${@+"$@"} </dev/null >/dev/null 2>&1 &
+        disown 2>/dev/null || true
+        ok "已成功在后台启动 ${TARGET_NAME}（代理已接管）"
+    fi
+elif [[ -n "$APP_BUNDLE_PATH" && "${AGY_CLI_MODE:-0}" != "1" ]]; then
     # 使用 macOS 原生 open 命令启动，保证 Dock 栏、窗口聚焦及独立后台运行
     open -n -a "$APP_BUNDLE_PATH" --args \
         --proxy-server="$PROXY_URL" \
         --proxy-bypass-list="localhost;127.0.0.1;::1" \
-        "$@"
+        ${@+"$@"}
     ok "已成功在后台启动 ${TARGET_NAME}（代理已接管）"
 else
     # 命令行直接 exec 启动
     exec "$TARGET_EXEC" \
         --proxy-server="$PROXY_URL" \
         --proxy-bypass-list="localhost;127.0.0.1;::1" \
-        "$@"
+        ${@+"$@"}
 fi

@@ -5,8 +5,8 @@
 <h1 align="center">Antigravity-Proxy-Mac</h1>
 
 <p align="center">
-  <b>🍎 专为 Antigravity 编辑器打造的 macOS ARM 代理注入工具</b><br>
-  无需 TUN 模式，精准代理 Antigravity 相关进程
+  <b>🍎 专为 Antigravity 编辑器 & Gemini 桌面客户端打造的 macOS ARM 代理注入工具</b><br>
+  无需 TUN 模式，精准代理 Antigravity / Gemini 相关进程
 </p>
 
 <p align="center">
@@ -80,10 +80,10 @@ chmod +x install.sh
 安装过程会自动完成：
 1. 自动编译 arm64 / universal dylib
 2. 安装组件至 `~/Library/Application Support/antigravity-proxy/`
-3. 在 `~/.zshrc` 中注册 `agy-proxy`、`agy-ide`、`agy-app` 全局快捷命令
+3. 在 `~/.zshrc` 中注册 `agy-proxy`、`agy-ide`、`agy-app`、`agy-gemini` 全局快捷命令
 4. 交互式引导配置代理协议、IP 与端口（并自动校验端口连通性）
 
-### 启动 Antigravity 与 Antigravity IDE
+### 启动 Antigravity、Antigravity IDE 与 Gemini
 
 ```bash
 # 启动 Antigravity IDE（默认并自动注入代理）
@@ -93,6 +93,11 @@ agy-ide
 
 # 启动轻量版 Antigravity 应用
 agy-app
+
+# 免 TUN 启动 Gemini 桌面客户端（/Applications/Gemini.app）
+agy-proxy gemini
+# 或使用别名（重跑 install.sh 后可用）
+agy-gemini
 
 # 支持直接传递自定义文件或工程目录
 agy-proxy /path/to/project
@@ -106,7 +111,13 @@ agy-proxy /path/to/project
 - **Electron 核心层**：通过 `--proxy-server` 原生参数彻底接管渲染进程与网络层
 - **IDE 设置层**：自动同步更新 `settings.json` 的 `http.proxy` 与 `http.proxySupport`
 - **后台服务层**：全套导出 `ALL_PROXY`、`GRPC_PROXY`、`HTTP_PROXY`，穿透 `language_server`
-- **底层 Hook 层**：保留 `antigravity_proxy.dylib` 供无 Hardened Runtime 限制的底层进程使用
+- **底层 Hook 层**：通过 `DYLD_INTERPOSE`（`__DATA,__interpose`）拦截 BSD socket `connect()`（兼容 Two-Level Namespace 与 IPv4/IPv6），精准接管静态链接 `libcurl` / `gRPC` 的原生应用（如 Gemini 桌面客户端）
+
+### Gemini 桌面客户端（`/Applications/Gemini.app`）支持说明
+
+Google 官方 `Gemini.app` 内部静态编译了 `libcurl` 与 `gRPC`，默认忽略 macOS 系统代理与 `HTTP_PROXY` 环境变量，且启用了 Hardened Runtime：
+- 首次运行 `agy-proxy gemini`（或 `./launch.sh gemini`）时，启动器会自动将 `/Applications/Gemini.app/Contents/MacOS/Gemini` 备份为 `Gemini.orig`，并重签解除 Hardened Runtime 限制（仅首次需要）。
+- 随后直接由当前 Shell 在后台拉起进程并注入 `antigravity_proxy.dylib`（绕过 `open` / `nohup` 的 `DYLD_*` 环境变量剥离），通过 `DYLD_INTERPOSE` 将所有外网 TCP `connect()` 透明重定向至本地代理。
 
 ---
 
@@ -154,7 +165,11 @@ agy-ide
 # 方式 C：启动轻量版 Antigravity 应用
 agy-app
 
-# 方式 D：直接使用 Antigravity IDE 打开指定工程目录或文件
+# 方式 D：免 TUN 启动 Gemini 桌面客户端
+agy-proxy gemini
+# 或：agy-gemini / ./launch.sh gemini
+
+# 方式 E：直接使用 Antigravity IDE 打开指定工程目录或文件
 agy-proxy ~/Code/my-project
 agy-ide .
 ```
@@ -281,7 +296,7 @@ ls -lh ~/Library/Logs/antigravity-proxy/
 | 日志内容 | 含义 | 状态 |
 |---------|------|------|
 | `Antigravity-Proxy-Mac v1.0.0 已加载` | dylib 注入成功 | ✅ 正常 |
-| `SOCKS5: 隧道建立成功, 目标=...` | 代理连接成功 | ✅ 正常 |
+| `socks5: 隧道建立成功, 目标=...` | 代理连接成功 | ✅ 正常 |
 | `本地地址直连` | 本地流量不走代理 | ✅ 正常 |
 | `连接代理服务器失败` | 代理软件未启动 | ❌ 需排查 |
 | `SOCKS5: 握手失败` | SOCKS5 协议错误 | ❌ 需排查 |

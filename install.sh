@@ -129,7 +129,8 @@ if [[ -f "$ZSHRC" ]]; then
         echo "alias agy-proxy='\"${LOCAL_BIN}/agy-proxy\"'" >> "$ZSHRC"
         echo "alias agy-ide='\"${LOCAL_BIN}/agy-proxy\" ide'" >> "$ZSHRC"
         echo "alias agy-app='\"${LOCAL_BIN}/agy-proxy\" app'" >> "$ZSHRC"
-        ok "已在 ~/.zshrc 中注册快捷别名: agy-proxy, agy-ide, agy-app"
+        echo "alias agy-gemini='\"${LOCAL_BIN}/agy-proxy\" gemini'" >> "$ZSHRC"
+        ok "已在 ~/.zshrc 中注册快捷别名: agy-proxy, agy-ide, agy-app, agy-gemini"
     fi
 fi
 
@@ -143,6 +144,7 @@ echo "🚀 启动方式（直接在终端运行）："
 echo -e "   ${CYAN}agy-proxy${NC}        # 启动 Antigravity IDE（默认并注入代理）"
 echo -e "   ${CYAN}agy-proxy ide${NC}    # 显式启动 Antigravity IDE"
 echo -e "   ${CYAN}agy-proxy app${NC}    # 启动轻量版 Antigravity 应用"
+echo -e "   ${CYAN}agy-proxy gemini${NC} # 免 TUN 启动 Gemini 桌面客户端"
 echo ""
 echo "💡 如果终端当前尚未刷新环境，也可直接执行："
 echo "   ${APP_SUPPORT_DIR}/launch.sh"

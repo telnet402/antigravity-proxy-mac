@@ -49,6 +49,11 @@ typedef struct {
 #define SOCKS5_ATYP_DOMAIN  0x03
 #define SOCKS5_ATYP_IPV6    0x04
 
+/* ===== dyld interpose 宏（支持 Two-Level Namespace） ===== */
+#define DYLD_INTERPOSE(_replacement, _replacee) \
+   __attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
+   __attribute__((section("__DATA,__interpose"))) = { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee }
+
 /* ===== 全局状态 ===== */
 static ProxyConfig  g_config;
 static int          g_initialized = 0;
@@ -136,17 +141,6 @@ static void load_config(void) {
     g_config.log_level  = 1;
     g_config.log_dir[0] = '\0';
 
-    /* 从环境变量读取（优先级最高） */
-    const char *env_host = getenv("AGY_PROXY_HOST");
-    const char *env_port = getenv("AGY_PROXY_PORT");
-    const char *env_type = getenv("AGY_PROXY_TYPE");
-
-    if (env_host) strncpy(g_config.proxy_host, env_host,
-                          sizeof(g_config.proxy_host) - 1);
-    if (env_port) g_config.proxy_port = atoi(env_port);
-    if (env_type) strncpy(g_config.proxy_type, env_type,
-                          sizeof(g_config.proxy_type) - 1);
-
     /* 尝试读取 config.json（简单 key=value 解析） */
     const char *config_paths[] = {
         "./config.json",
@@ -165,6 +159,7 @@ static void load_config(void) {
                 continue;
         } else {
             strncpy(expanded, config_paths[i], sizeof(expanded) - 1);
+            expanded[sizeof(expanded) - 1] = '\0';
         }
 
         FILE *fp = fopen(expanded, "r");
@@ -230,10 +225,26 @@ static void load_config(void) {
         fclose(fp);
         break;
     }
+
+    /* 从环境变量读取（优先级最高） */
+    const char *env_host = getenv("AGY_PROXY_HOST");
+    const char *env_port = getenv("AGY_PROXY_PORT");
+    const char *env_type = getenv("AGY_PROXY_TYPE");
+
+    if (env_host) {
+        strncpy(g_config.proxy_host, env_host, sizeof(g_config.proxy_host) - 1);
+        g_config.proxy_host[sizeof(g_config.proxy_host) - 1] = '\0';
+    }
+    if (env_port) g_config.proxy_port = atoi(env_port);
+    if (env_type) {
+        strncpy(g_config.proxy_type, env_type, sizeof(g_config.proxy_type) - 1);
+        g_config.proxy_type[sizeof(g_config.proxy_type) - 1] = '\0';
+    }
 }
 
-/* ===== 判断是否为本地地址（直连） ===== */
+/* ===== 判断是否为本地地址或非IP地址（直连） ===== */
 static int is_local_addr(const struct sockaddr *addr) {
+    if (!addr) return 1;
     if (addr->sa_family == AF_INET) {
         struct sockaddr_in *sin = (struct sockaddr_in *)addr;
         uint32_t ip = ntohl(sin->sin_addr.s_addr);
@@ -243,8 +254,24 @@ static int is_local_addr(const struct sockaddr *addr) {
         if ((ip >> 16) == 0xC0A8) return 1; /* 192.168.x.x */
         if ((ip >> 20) == 0xAC1)  return 1; /* 172.16-31.x.x */
         if (ip == 0) return 1;               /* 0.0.0.0 */
+        return 0;
     }
-    return 0;
+    if (addr->sa_family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)addr;
+        if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) return 1;
+        if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) return 1;
+        if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) return 1;
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            uint32_t ip = ntohl(*(uint32_t *)&sin6->sin6_addr.s6_addr[12]);
+            if ((ip >> 24) == 127 || (ip >> 24) == 10 ||
+                (ip >> 16) == 0xC0A8 || (ip >> 20) == 0xAC1 || ip == 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    /* AF_UNIX 等非 TCP/IP 地址直接放行 */
+    return 1;
 }
 
 /* ===== SOCKS5 握手 ===== */
@@ -371,68 +398,102 @@ static int connect_via_proxy(int sockfd, const struct sockaddr *addr,
     int orig_flags = fcntl(sockfd, F_GETFL, 0);
     int is_nonblock = (orig_flags & O_NONBLOCK) != 0;
 
-    /* 临时切换为阻塞模式进行握手 */
-    if (is_nonblock) {
-        fcntl(sockfd, F_SETFL, orig_flags & ~O_NONBLOCK);
+    /* 若目标为 IPv6，由于代理为 IPv4，新建 AF_INET socket 连接代理后再 dup2 替换 */
+    int work_fd = sockfd;
+    int is_ipv6_dup = 0;
+    if (addr->sa_family == AF_INET6) {
+        work_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (work_fd < 0) {
+            proxy_log(1, "创建 IPv4 临时 socket 失败: %s", strerror(errno));
+            return -1;
+        }
+        is_ipv6_dup = 1;
+    } else if (is_nonblock) {
+        /* 临时切换为阻塞模式进行握手 */
+        fcntl(work_fd, F_SETFL, orig_flags & ~O_NONBLOCK);
     }
 
-    /* 调用原始 connect 连接到代理 */
-    connect_fn_t orig_connect = (connect_fn_t)dlsym(RTLD_NEXT, "connect");
-    int ret = orig_connect(sockfd, (struct sockaddr *)&proxy_addr,
-                           sizeof(proxy_addr));
+    /* 调用原始 connect 连接到代理（在 DYLD_INTERPOSE 中本模块直接调用 connect 即为原生实现） */
+    int ret = connect(work_fd, (struct sockaddr *)&proxy_addr,
+                      sizeof(proxy_addr));
     if (ret < 0 && errno != EINPROGRESS) {
         proxy_log(1, "连接代理服务器失败: %s:%d - %s",
                   g_config.proxy_host, g_config.proxy_port, strerror(errno));
-        if (is_nonblock) fcntl(sockfd, F_SETFL, orig_flags);
+        if (is_ipv6_dup) close(work_fd);
+        else if (is_nonblock) fcntl(sockfd, F_SETFL, orig_flags);
         return -1;
     }
 
-    /* 等待连接完成（用于非阻塞 socket 临时切阻塞） */
+    /* 等待连接完成 */
     if (ret < 0) {
         fd_set wfds;
         struct timeval tv = {10, 0};
         FD_ZERO(&wfds);
-        FD_SET(sockfd, &wfds);
-        if (select(sockfd + 1, NULL, &wfds, NULL, &tv) <= 0) {
+        FD_SET(work_fd, &wfds);
+        if (select(work_fd + 1, NULL, &wfds, NULL, &tv) <= 0) {
             proxy_log(1, "连接代理超时");
-            if (is_nonblock) fcntl(sockfd, F_SETFL, orig_flags);
+            if (is_ipv6_dup) close(work_fd);
+            else if (is_nonblock) fcntl(sockfd, F_SETFL, orig_flags);
             return -1;
         }
         int err = 0;
         socklen_t len = sizeof(err);
-        getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &len);
+        getsockopt(work_fd, SOL_SOCKET, SO_ERROR, &err, &len);
         if (err != 0) {
             proxy_log(1, "代理连接错误: %s", strerror(err));
-            if (is_nonblock) fcntl(sockfd, F_SETFL, orig_flags);
+            if (is_ipv6_dup) close(work_fd);
+            else if (is_nonblock) fcntl(sockfd, F_SETFL, orig_flags);
             errno = err;
             return -1;
         }
     }
 
-    /* 执行 SOCKS5 握手 */
+    /* 执行 SOCKS5 或 HTTP CONNECT 握手 */
     if (strncmp(g_config.proxy_type, "socks5", 6) == 0) {
-        ret = socks5_handshake(sockfd, addr);
+        ret = socks5_handshake(work_fd, addr);
     } else {
         /* HTTP CONNECT 代理 */
         char req[512];
-        int req_len = snprintf(req, sizeof(req),
-            "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n",
-            dst_ip, dst_port, dst_ip, dst_port);
-        send(sockfd, req, req_len, 0);
+        int req_len;
+        if (addr->sa_family == AF_INET6) {
+            req_len = snprintf(req, sizeof(req),
+                "CONNECT [%s]:%d HTTP/1.1\r\nHost: [%s]:%d\r\n\r\n",
+                dst_ip, dst_port, dst_ip, dst_port);
+        } else {
+            req_len = snprintf(req, sizeof(req),
+                "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n",
+                dst_ip, dst_port, dst_ip, dst_port);
+        }
+        send(work_fd, req, req_len, 0);
 
         char resp[256];
-        recv(sockfd, resp, sizeof(resp) - 1, 0);
-        resp[sizeof(resp) - 1] = '\0';
-        ret = (strstr(resp, "200") != NULL) ? 0 : -1;
+        int n = (int)recv(work_fd, resp, sizeof(resp) - 1, 0);
+        if (n > 0) {
+            resp[n] = '\0';
+            ret = (strstr(resp, "200") != NULL) ? 0 : -1;
+        } else {
+            ret = -1;
+        }
+    }
+
+    if (ret == 0 && is_ipv6_dup) {
+        if (dup2(work_fd, sockfd) < 0) {
+            proxy_log(1, "dup2 替换 socket 失败: %s", strerror(errno));
+            close(work_fd);
+            return -1;
+        }
+        close(work_fd);
+    } else if (is_ipv6_dup) {
+        close(work_fd);
     }
 
     /* 恢复原始标志 */
     if (is_nonblock) fcntl(sockfd, F_SETFL, orig_flags);
 
     if (ret == 0) {
-        proxy_log(1, "SOCKS5: 隧道建立成功, 目标=%s:%d", dst_ip, dst_port);
+        proxy_log(1, "%s: 隧道建立成功, 目标=%s:%d", g_config.proxy_type, dst_ip, dst_port);
     } else {
-        proxy_log(1, "SOCKS5: 握手失败, 目标=%s:%d", dst_ip, dst_port);
+        proxy_log(1, "%s: 握手失败, 目标=%s:%d", g_config.proxy_type, dst_ip, dst_port);
         errno = ECONNREFUSED;
     }
 
@@ -451,6 +512,7 @@ static void proxy_init(void) {
     load_config();
     init_log_file();
     g_initialized = 1;
+    pthread_mutex_unlock(&g_mutex);
 
     proxy_log(1, "=================================================");
     proxy_log(1, "%s v%s 已加载", PRODUCT, VERSION);
@@ -458,8 +520,6 @@ static void proxy_init(void) {
     proxy_log(1, "代理地址: %s:%d", g_config.proxy_host, g_config.proxy_port);
     proxy_log(1, "状态: %s", g_config.enabled ? "已启用" : "已禁用");
     proxy_log(1, "=================================================");
-
-    pthread_mutex_unlock(&g_mutex);
 }
 
 /* ===== 清理（dylib 析构函数） ===== */
@@ -473,28 +533,28 @@ static void proxy_fini(void) {
 }
 
 /* ===== Hook: connect() ===== */
-int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    connect_fn_t orig_connect = (connect_fn_t)dlsym(RTLD_NEXT, "connect");
-
+static int my_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     if (!g_initialized || !g_config.enabled) {
-        return orig_connect(sockfd, addr, addrlen);
+        return connect(sockfd, addr, addrlen);
     }
 
     /* 只代理 TCP 连接 */
     int sock_type = 0;
     socklen_t opt_len = sizeof(sock_type);
-    getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &sock_type, &opt_len);
-    if (sock_type != SOCK_STREAM) {
+    if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &sock_type, &opt_len) != 0 ||
+        sock_type != SOCK_STREAM) {
         proxy_log(2, "非 SOCK_STREAM socket 直连 (type=%d)", sock_type);
-        return orig_connect(sockfd, addr, addrlen);
+        return connect(sockfd, addr, addrlen);
     }
 
     /* 本地地址直连 */
     if (is_local_addr(addr)) {
         proxy_log(2, "本地地址直连");
-        return orig_connect(sockfd, addr, addrlen);
+        return connect(sockfd, addr, addrlen);
     }
 
     /* 连接到代理 */
     return connect_via_proxy(sockfd, addr, addrlen);
 }
+
+DYLD_INTERPOSE(my_connect, connect);
