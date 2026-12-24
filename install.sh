@@ -32,12 +32,12 @@ else
     warn "未检测到 clang，跳过 dylib 编译（将采用原生代理注入方案）"
 fi
 
-# ---------- 编译 Universal dylib ----------
+# ---------- 编译 Universal dylib 与原生启动器 ----------
 if command -v clang &>/dev/null; then
-    info "正在编译底层 Hook 动态库..."
+    info "正在编译底层 Hook 动态库与原生启动器..."
     cd "$SCRIPT_DIR"
-    make universal >/dev/null 2>&1 || make arm64 >/dev/null 2>&1 || true
-    ok "动态库准备完成"
+    make all >/dev/null 2>&1 || make arm64 >/dev/null 2>&1 || true
+    ok "动态库与启动器准备完成"
 fi
 
 # ---------- 安装目录 ----------
@@ -48,8 +48,17 @@ mkdir -p "$APP_SUPPORT_DIR"
 cp -f "${SCRIPT_DIR}/launch.sh" "${APP_SUPPORT_DIR}/launch.sh"
 chmod +x "${APP_SUPPORT_DIR}/launch.sh"
 
+if [[ -f "${SCRIPT_DIR}/setup_apps.sh" ]]; then
+    cp -f "${SCRIPT_DIR}/setup_apps.sh" "${APP_SUPPORT_DIR}/setup_apps.sh"
+    chmod +x "${APP_SUPPORT_DIR}/setup_apps.sh"
+fi
+
 if [[ -f "${SCRIPT_DIR}/output/antigravity_proxy.dylib" ]]; then
     cp -f "${SCRIPT_DIR}/output/antigravity_proxy.dylib" "${APP_SUPPORT_DIR}/antigravity_proxy.dylib"
+fi
+
+if [[ -f "${SCRIPT_DIR}/output/app_wrapper" ]]; then
+    cp -f "${SCRIPT_DIR}/output/app_wrapper" "${APP_SUPPORT_DIR}/app_wrapper"
 fi
 
 # ---------- 配置向导 ----------
@@ -132,6 +141,11 @@ if [[ -f "$ZSHRC" ]]; then
         echo "alias agy-gemini='\"${LOCAL_BIN}/agy-proxy\" gemini'" >> "$ZSHRC"
         ok "已在 ~/.zshrc 中注册快捷别名: agy-proxy, agy-ide, agy-app, agy-gemini"
     fi
+fi
+
+# ---------- 适配三款桌面应用（直接点图标走代理 + 固定签名） ----------
+if [[ -x "${SCRIPT_DIR}/setup_apps.sh" || -f "${SCRIPT_DIR}/setup_apps.sh" ]]; then
+    bash "${SCRIPT_DIR}/setup_apps.sh"
 fi
 
 # ---------- 完成提示 ----------

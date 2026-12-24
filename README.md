@@ -78,10 +78,11 @@ chmod +x install.sh
 ```
 
 安装过程会自动完成：
-1. 自动编译 arm64 / universal dylib
+1. 自动编译 arm64 / universal dylib 与通用原生 Mach-O 启动器（`app_wrapper`）
 2. 安装组件至 `~/Library/Application Support/antigravity-proxy/`
 3. 在 `~/.zshrc` 中注册 `agy-proxy`、`agy-ide`、`agy-app`、`agy-gemini` 全局快捷命令
 4. 交互式引导配置代理协议、IP 与端口（并自动校验端口连通性）
+5. 自动生成本地固定代码签名证书（`AntigravityProxySigner`），并为 **Antigravity IDE**、**Antigravity**、**Gemini** 三款应用部署原生启动器（实现直接从 Dock / Spotlight / Finder 点击图标即可默认走代理，且避免 Keychain 反复弹窗输密码）
 
 ### 启动 Antigravity、Antigravity IDE 与 Gemini
 
@@ -113,11 +114,12 @@ agy-proxy /path/to/project
 - **后台服务层**：全套导出 `ALL_PROXY`、`GRPC_PROXY`、`HTTP_PROXY`，穿透 `language_server`
 - **底层 Hook 层**：通过 `DYLD_INTERPOSE`（`__DATA,__interpose`）拦截 BSD socket `connect()`（兼容 Two-Level Namespace 与 IPv4/IPv6），精准接管静态链接 `libcurl` / `gRPC` 的原生应用（如 Gemini 桌面客户端）
 
-### Gemini 桌面客户端（`/Applications/Gemini.app`）支持说明
+### 三款桌面应用直连支持（无需命令行，点图标即走代理）
 
-Google 官方 `Gemini.app` 内部静态编译了 `libcurl` 与 `gRPC`，默认忽略 macOS 系统代理与 `HTTP_PROXY` 环境变量，且启用了 Hardened Runtime：
-- 首次运行 `agy-proxy gemini`（或 `./launch.sh gemini`）时，启动器会自动将 `/Applications/Gemini.app/Contents/MacOS/Gemini` 备份为 `Gemini.orig`，并重签解除 Hardened Runtime 限制（仅首次需要）。
-- 随后直接由当前 Shell 在后台拉起进程并注入 `antigravity_proxy.dylib`（绕过 `open` / `nohup` 的 `DYLD_*` 环境变量剥离），通过 `DYLD_INTERPOSE` 将所有外网 TCP `connect()` 透明重定向至本地代理。
+执行 `./install.sh` 或独立运行 `./setup_apps.sh` 后，工具会自动完成以下适配：
+1. **原生 Mach-O Wrapper**：为 `Antigravity IDE`、`Antigravity`、`Gemini` 部署通用原生启动器（原主程序安全备份为 `.orig` / `.real`），从 Dock / Spotlight / Finder 直接打开时自动读取 `config.json` 并注入 `DYLD_INSERT_LIBRARIES` 与代理环境变量。
+2. **固定代码签名证书**：自动在登录钥匙串创建并信任 `AntigravityProxySigner` 证书，替代无身份的 ad-hoc 签名，避免打开 Gemini 等应用时 Keychain 反复弹窗要求输入密码（首次访问旧条目点击一次“始终允许”即可）。
+3. **一键还原**：若应用官方更新或需恢复原版，随时运行 `./setup_apps.sh restore` 即可还原，或重新运行 `./setup_apps.sh` 重新适配。
 
 ---
 
