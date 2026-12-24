@@ -207,7 +207,7 @@ if [[ -n "$DYLIB" ]]; then
 fi
 
 # ---------- Gemini.app Hardened Runtime 预处理 ----------
-if [[ "$TARGET_NAME" == "Gemini" ]]; then
+if [[ "$TARGET_NAME" == "Gemini" && ! -f "${TARGET_EXEC}.real" ]]; then
     _codesign_info="$(codesign -dv "$TARGET_EXEC" 2>&1 || true)"
     if [[ "$_codesign_info" == *"(runtime)"* ]]; then
         info "检测到 Gemini.app 启用了 Hardened Runtime，正在解除注入限制（仅首次需要）..."
@@ -215,7 +215,11 @@ if [[ "$TARGET_NAME" == "Gemini" ]]; then
             cp -p "$TARGET_EXEC" "${TARGET_EXEC}.orig"
             info "已备份原始可执行文件到: ${TARGET_EXEC}.orig"
         fi
-        codesign -f -s - "$TARGET_EXEC" >/dev/null 2>&1
+        _signer="-"
+        if security find-identity -v -p codesigning 2>/dev/null | grep -q "AntigravityProxySigner"; then
+            _signer="AntigravityProxySigner"
+        fi
+        codesign -f -s "$_signer" "$TARGET_EXEC" >/dev/null 2>&1
         ok "Gemini.app 注入限制已解除 ✓"
     fi
 fi
@@ -238,10 +242,14 @@ fi
 
 # 检查当前是否在后台运行或者用户指定了命令行模式
 if [[ "$TARGET_NAME" == "Gemini" ]]; then
-    # LaunchServices (open) 与 /usr/bin/nohup 均会触发 SIP 剥离 DYLD_* 变量，因此由当前 shell 直接后台拉起
-    if [[ "${AGY_CLI_MODE:-0}" == "1" ]]; then
+    if [[ -f "${TARGET_EXEC}.real" && "${AGY_CLI_MODE:-0}" != "1" ]]; then
+        # 已部署原生 Mach-O Wrapper，可直接通过 open -n -a 启动并由 Wrapper 注入代理
+        open -n -a "$APP_BUNDLE_PATH" ${@+"$@"}
+        ok "已成功在后台启动 ${TARGET_NAME}（Wrapper 已接管代理）"
+    elif [[ "${AGY_CLI_MODE:-0}" == "1" ]]; then
         exec "$TARGET_EXEC" ${@+"$@"}
     else
+        # LaunchServices (open) 与 /usr/bin/nohup 均会触发 SIP 剥离 DYLD_* 变量，因此由当前 shell 直接后台拉起
         "$TARGET_EXEC" ${@+"$@"} </dev/null >/dev/null 2>&1 &
         disown 2>/dev/null || true
         ok "已成功在后台启动 ${TARGET_NAME}（代理已接管）"
